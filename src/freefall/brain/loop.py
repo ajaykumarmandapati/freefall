@@ -42,7 +42,7 @@ from ..commands import (
 from ..decide import base as dq
 from ..decide.base import Decider
 from ..open_links import SCHEME
-from ..providers.base import Message, Provider
+from ..providers.base import Message, Provider, ProviderError
 from ..redact import error_text
 from ..safety.gate import AX_FOCUS_FAILED, FOCUS_KEYS, MODIFIER_KEYS, SafetyGate, Verdict, leaves_field_at
 from ..safety.acting import acting
@@ -75,6 +75,14 @@ TARGET_NOT_IN_FRONT = "target app is not in front; nothing was typed"
 # After an approved click while a refocus is due: how long to wait for the
 # app it brings forward to read back as frontmost (_retarget).
 RETARGET_WAIT_S = 0.5
+# Ollama runs its Qwen tool-call parser over every reply, tools or not. When the
+# model starts tool-call XML it cannot finish, the stream ends with this Go
+# encoding/xml error instead of the text (ollama/ollama#16383, public #1060).
+TOOLCALL_PARSE_ERROR = re.compile(r"XML syntax error|tool call parsing failed", re.I)
+TOOLCALL_RETRY_FEEDBACK = (
+    "Your last reply could not be read: it began tool-call XML. "
+    "Reply with plain command lines only, no XML or tool-call tags."
+)
 # Apps a pending click is never typed into, without asking (lower case):
 # password, authorization and Touch ID sheets, Gatekeeper and other system
 # dialogs, notification alerts. CoreServicesUIAgent's real id is
@@ -370,6 +378,7 @@ class Brain:
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
         self._model_failed = False  # the last turn ended because the model call failed
+        self._parse_retried = False  # a turn was planned again after a tool-call parse error
         self.last_point = None  # PointResult of the last `point` line
         self._inspected = False  # guide: this turn asked to inspect, so another turn follows
         self._showed = False  # guide: this turn had a line that was not refused
@@ -1989,6 +1998,21 @@ class Brain:
         return p
 
     # -------------------------------------------------------------------- run
+    def _retry_after_parse_error(self, exc: Exception, turn: int) -> bool:
+        """Plan the turn again after the server's tool-call parser rejected the
+        reply (TOOLCALL_PARSE_ERROR). Once per task, and only when nothing in
+        that turn acted, so no line runs twice. The retry counts as a turn."""
+        if self._parse_retried or not self._model_failed or self._turn_mutated or self.killswitch.stopped:
+            return False
+        if not isinstance(exc, ProviderError) or not TOOLCALL_PARSE_ERROR.search(str(exc)):
+            return False
+        self._parse_retried = True
+        detail = error_text(exc)
+        self.print(f"model reply rejected by the server's tool-call parser; planning turn {turn} again: {detail[:160]}")
+        self._log("provider_retry", turn=turn, error=detail)
+        self.feedback.append(TOOLCALL_RETRY_FEEDBACK)
+        return True
+
     async def run(self, task: str) -> RunResult:
         """Run a task. Held keys and buttons are released however it ends,
         including a cancel (user stop, session closed) or an unexpected error.
@@ -2089,6 +2113,8 @@ class Brain:
             try:
                 n, stopped = await turn_task
             except Exception as exc:
+                if self._retry_after_parse_error(exc, turn):
+                    continue
                 result.status, result.error = "error", error_text(exc)
                 if self._model_failed:
                     result.failed_model = str(getattr(self.provider, "name", "") or "the model")[:80]
